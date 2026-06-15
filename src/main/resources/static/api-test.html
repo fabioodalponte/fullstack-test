@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QuizApp API Test Runner</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: Arial, Helvetica, sans-serif;
+      background: #f6f7f9;
+      color: #1d232a;
+    }
+
+    body {
+      margin: 0;
+      padding: 28px;
+    }
+
+    main {
+      max-width: 1100px;
+      margin: 0 auto;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 28px;
+    }
+
+    .subtitle {
+      margin: 0 0 22px;
+      color: #5b6470;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 22px;
+    }
+
+    button {
+      border: 1px solid #155f9c;
+      background: #1769aa;
+      color: #fff;
+      border-radius: 6px;
+      padding: 10px 14px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    button.secondary {
+      background: #fff;
+      color: #1769aa;
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+
+    .card {
+      background: #fff;
+      border: 1px solid #d8dee6;
+      border-radius: 8px;
+      padding: 14px;
+    }
+
+    .card h2 {
+      margin: 0 0 8px;
+      font-size: 16px;
+    }
+
+    .status {
+      display: inline-block;
+      border-radius: 999px;
+      padding: 4px 8px;
+      font-size: 12px;
+      font-weight: 700;
+      background: #eef1f5;
+      color: #4d5966;
+    }
+
+    .status.pass {
+      background: #e6f6ed;
+      color: #177245;
+    }
+
+    .status.fail {
+      background: #fdeaea;
+      color: #b42318;
+    }
+
+    .status.running {
+      background: #fff3cd;
+      color: #7a5b00;
+    }
+
+    pre {
+      margin: 0;
+      padding: 14px;
+      overflow: auto;
+      max-height: 460px;
+      background: #101820;
+      color: #e7edf3;
+      border-radius: 8px;
+      line-height: 1.45;
+      font-size: 13px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+<main>
+  <h1>QuizApp API Test Runner</h1>
+  <p class="subtitle">Run visible smoke tests against the local backend on port 8081.</p>
+
+  <div class="controls">
+    <button id="runHappyPath">Run Happy Path</button>
+    <button id="runFailurePath" class="secondary">Run Notification Failure</button>
+    <button id="runLeakCheck" class="secondary">Run Leak Check</button>
+    <button id="clearLog" class="secondary">Clear</button>
+  </div>
+
+  <section class="grid">
+    <article class="card">
+      <h2>Backend</h2>
+      <span id="backendStatus" class="status">Not checked</span>
+    </article>
+    <article class="card">
+      <h2>Latest Attempt</h2>
+      <span id="attemptStatus" class="status">None</span>
+    </article>
+    <article class="card">
+      <h2>Notification</h2>
+      <span id="notificationStatus" class="status">None</span>
+    </article>
+    <article class="card">
+      <h2>Correct Answer Leak Check</h2>
+      <span id="leakStatus" class="status">Not checked</span>
+    </article>
+  </section>
+
+  <pre id="output">Ready.</pre>
+</main>
+
+<script>
+  const output = document.getElementById('output');
+  const buttons = [...document.querySelectorAll('button')];
+  const backendStatus = document.getElementById('backendStatus');
+  const attemptStatus = document.getElementById('attemptStatus');
+  const notificationStatus = document.getElementById('notificationStatus');
+  const leakStatus = document.getElementById('leakStatus');
+
+  function setStatus(element, label, mode) {
+    element.textContent = label;
+    element.className = `status ${mode || ''}`.trim();
+  }
+
+  function write(title, data) {
+    output.textContent += `\n\n=== ${title} ===\n${typeof data === 'string' ? data : JSON.stringify(data, null, 2)}`;
+    output.scrollTop = output.scrollHeight;
+  }
+
+  function setBusy(busy) {
+    buttons.forEach(button => {
+      if (button.id !== 'clearLog') {
+        button.disabled = busy;
+      }
+    });
+  }
+
+  async function request(method, path, body) {
+    const response = await fetch(path, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined
+    });
+    const text = await response.text();
+    const payload = text ? JSON.parse(text) : null;
+    if (!response.ok) {
+      throw new Error(`${method} ${path} failed: ${response.status} ${text}`);
+    }
+    write(`${method} ${path}`, payload);
+    return payload;
+  }
+
+  function hasAnswerLeak(payload) {
+    return /correctAnswer|correct_answer|correctAnswerIndicator/.test(JSON.stringify(payload));
+  }
+
+  async function loadQuiz() {
+    const quizzes = await request('GET', '/api/quizzes');
+    setStatus(backendStatus, `${quizzes.length} quizzes`, 'pass');
+    if (!quizzes.length) {
+      throw new Error('No seeded quizzes returned');
+    }
+    const quiz = await request('GET', `/api/quizzes/${quizzes[0].id}`);
+    return { quizzes, quiz };
+  }
+
+  function answersFor(quiz, selectedOptionKey) {
+    return quiz.questions.map(question => ({
+      questionId: question.id,
+      selectedOptionKey
+    }));
+  }
+
+  async function waitForNotification(attemptId, expectedStatus) {
+    for (let index = 0; index < 25; index++) {
+      const notification = await request('GET', `/api/attempts/${attemptId}/notification`);
+      setStatus(notificationStatus, notification.status, notification.status === 'FAILED' ? 'fail' : 'pass');
+      if (notification.status === expectedStatus) {
+        return notification;
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    throw new Error(`Notification did not reach ${expectedStatus}`);
+  }
+
+  async function runHappyPath() {
+    setBusy(true);
+    try {
+      setStatus(backendStatus, 'Running', 'running');
+      setStatus(attemptStatus, 'Running', 'running');
+      setStatus(notificationStatus, 'Running', 'running');
+      const { quiz } = await loadQuiz();
+      const attempt = await request('POST', `/api/quizzes/${quiz.id}/attempts`, {
+        name: 'Chrome Test User',
+        email: `chrome-test-${Date.now()}@example.com`
+      });
+      setStatus(attemptStatus, `Started #${attempt.attemptId}`, 'running');
+      const result = await request('POST', `/api/attempts/${attempt.attemptId}/submit`, {
+        answers: answersFor(quiz, 'A')
+      });
+      setStatus(attemptStatus, `Completed ${result.scoreCorrect}/${result.totalQuestions}`, 'pass');
+      await waitForNotification(attempt.attemptId, 'SENT');
+      await request('GET', `/api/attempts/${attempt.attemptId}/results`);
+      await request('GET', `/api/users/${attempt.userId}/attempts`);
+      await request('GET', `/api/users/${attempt.userId}/stats`);
+      write('Happy path complete', 'Submission, results, progress, stats, and notification all worked.');
+    } catch (error) {
+      write('Error', error.message);
+      setStatus(attemptStatus, 'Failed', 'fail');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runFailurePath() {
+    setBusy(true);
+    try {
+      setStatus(notificationStatus, 'Running failure case', 'running');
+      const { quiz } = await loadQuiz();
+      const attempt = await request('POST', `/api/quizzes/${quiz.id}/attempts`, {
+        name: 'Chrome Failure User',
+        email: `fail-notification-${Date.now()}@example.com`
+      });
+      const result = await request('POST', `/api/attempts/${attempt.attemptId}/submit`, {
+        answers: answersFor(quiz, 'A')
+      });
+      setStatus(attemptStatus, `Submit succeeded #${result.attemptId}`, 'pass');
+      await waitForNotification(attempt.attemptId, 'FAILED');
+      write('Failure path complete', 'Submission succeeded while notification was tracked as FAILED.');
+    } catch (error) {
+      write('Error', error.message);
+      setStatus(notificationStatus, 'Unexpected failure', 'fail');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runLeakCheck() {
+    setBusy(true);
+    try {
+      setStatus(leakStatus, 'Checking', 'running');
+      const { quiz, quizzes } = await loadQuiz();
+      const attempt = await request('POST', `/api/quizzes/${quiz.id}/attempts`, {
+        name: 'Leak Check User',
+        email: `leak-check-${Date.now()}@example.com`
+      });
+      const leaked = hasAnswerLeak(quizzes) || hasAnswerLeak(quiz) || hasAnswerLeak(attempt);
+      setStatus(leakStatus, leaked ? 'Leak found' : 'No leak', leaked ? 'fail' : 'pass');
+      write('Leak check complete', leaked ? 'Potential answer field found.' : 'No correct answer fields found in quiz list, quiz detail, or start attempt response.');
+    } catch (error) {
+      write('Error', error.message);
+      setStatus(leakStatus, 'Failed', 'fail');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  document.getElementById('runHappyPath').addEventListener('click', runHappyPath);
+  document.getElementById('runFailurePath').addEventListener('click', runFailurePath);
+  document.getElementById('runLeakCheck').addEventListener('click', runLeakCheck);
+  document.getElementById('clearLog').addEventListener('click', () => {
+    output.textContent = 'Ready.';
+  });
+
+  loadQuiz().catch(error => {
+    setStatus(backendStatus, 'Offline', 'fail');
+    write('Startup check failed', error.message);
+  });
+</script>
+</body>
+</html>

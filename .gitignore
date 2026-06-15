@@ -1,0 +1,10 @@
+target/
+.gradle/
+build/
+node_modules/
+vendor/
+venv/
+.idea/
+*.iml
+.claude/
+.github/modernize/
